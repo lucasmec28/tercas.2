@@ -118,6 +118,29 @@ def numeric(target: dict, field: str, label: str, group: str, *, minimum: float 
     )
 
 
+def change_characteristic_load_unit() -> None:
+    # Recreate each field from its last canonical load on a unit change.
+    epoch_key = widget_key("load_unit_epoch")
+    st.session_state[epoch_key] = st.session_state.get(epoch_key, 0) + 1
+
+
+def characteristic_load(target: dict, field: str, label: str, width_m: float | None,
+                        *, step: float = 0.05, digits: int = 3,
+                        help_text: str | None = None) -> None:
+    unit = "kN/m" if width_m is None else "kN/m²"
+    epoch = st.session_state.get(widget_key("load_unit_epoch"), 0)
+    key = widget_key(f"characteristic_{epoch}_{field}")
+    # Stable widget values preserve the area intensity if tributary width changes.
+    if key not in st.session_state:
+        st.session_state[key] = float(target[field]) / (width_m if width_m is not None else 1.0)
+    entered = st.number_input(f"{label} ({unit})", min_value=0.0, step=step,
+                              format=f"%.{digits}f", key=key, help=help_text,
+                              persist_state="session")
+    target[field] = entered if width_m is None else entered * width_m
+    if width_m is not None:
+        st.caption(f"No cálculo: {number(target[field], 6)} kN/m")
+
+
 def boolean(target: dict, field: str, label: str, group: str, help_text: str | None = None) -> None:
     target[field] = st.checkbox(label, value=bool(target[field]), key=widget_key(f"{group}_{field}"),
                                 help=help_text, persist_state="session")
@@ -293,20 +316,50 @@ with tab_loads:
         default=loads["mode"], required=True, key=widget_key("load_mode"),
     )
     if loads["mode"] == "characteristic":
-        st.info("Informe cargas lineares características. O peso próprio do perfil é acrescentado automaticamente; pressão e sucção são casos alternativos.")
+        entry = st.segmented_control(
+            "Unidade das cargas distribuídas", ["linear", "area"],
+            format_func=lambda v: "Linear (kN/m)" if v == "linear" else "Por área (kN/m²)",
+            default="linear", required=True, key=widget_key("characteristic_entry"),
+            on_change=change_characteristic_load_unit, persist_state="session",
+        )
+        gravity_width = live_width = wind_width = None
+        if entry == "area":
+            gravity_width = st.number_input(
+                "Faixa tributária principal (m)", min_value=0.001, value=1.0,
+                step=0.1, format="%.3f", key=widget_key("tributary_main"), persist_state="session",
+                help="Em uma barra interna com espaçamento regular, use a distância entre barras. "
+                          "Na borda ou com vãos desiguais, use a largura de influência real. "
+                          "Meça na mesma base da carga: projeção horizontal, plano de cobertura ou fachada.",
+            )
+            live_width = wind_width = gravity_width
+            if st.checkbox("Sobrecarga ou vento em outra base de área",
+                           key=widget_key("other_tributary_bases"), persist_state="session"):
+                live_col, wind_col = st.columns(2)
+                with live_col:
+                    live_width = st.number_input("Faixa tributária da sobrecarga (m)", min_value=0.001,
+                        value=gravity_width, step=0.1, format="%.3f",
+                        key=widget_key("tributary_live"), persist_state="session")
+                with wind_col:
+                    wind_width = st.number_input("Faixa tributária do vento (m)", min_value=0.001,
+                        value=gravity_width, step=0.1, format="%.3f",
+                        key=widget_key("tributary_wind"), persist_state="session")
+            st.caption("O app multiplica cada carga pela faixa na mesma base de área. "
+                       "O JSON continua salvando os valores lineares usados no cálculo.")
+        st.info("O peso próprio do perfil é acrescentado automaticamente; pressão e sucção são casos alternativos.")
         left, right = st.columns(2, gap="large")
         with left, st.container(border=True):
             st.subheader("Gravidade")
-            numeric(loads, "g_metal_kNm", "Permanentes metálicas adicionais (kN/m)", "loads", step=0.01, digits=6,
-                    help_text="Exclua o peso próprio do perfil, calculado pela geometria. Inclua apenas os demais componentes metálicos.")
-            numeric(loads, "g_roof_kNm", "Telha e componentes industrializados (kN/m)", "loads", step=0.05, digits=3)
-            numeric(loads, "q_kNm", "Ação variável distribuída Q (kN/m)", "loads", step=0.05, digits=3)
+            characteristic_load(loads, "g_metal_kNm", "Permanentes metálicas adicionais", gravity_width,
+                                step=0.01, digits=6,
+                                help_text="Exclua o peso próprio do perfil, calculado pela geometria. Inclua apenas os demais componentes metálicos.")
+            characteristic_load(loads, "g_roof_kNm", "Telha e componentes industrializados", gravity_width)
+            characteristic_load(loads, "q_kNm", "Ação variável distribuída Q", live_width)
             st.caption('A gravidade é vertical: gera My negativo na travessa aberta para baixo.' if wall else "A gravidade é vertical e será decomposta conforme a inclinação da cobertura.")
         with right, st.container(border=True):
             st.subheader('Vento perpendicular ao fechamento' if wall else "Vento normal à cobertura")
-            numeric(loads, "wind_down_kNm", 'Pressão horizontal (kN/m)' if wall else "Pressão — para baixo (kN/m)", "loads", step=0.05, digits=3)
-            numeric(loads, "wind_up_kNm", 'Sucção horizontal (kN/m)' if wall else "Sucção — para cima (kN/m)", "loads", step=0.05, digits=3)
-            st.caption("Use magnitudes positivas já convertidas pela faixa tributária. O cálculo das pressões de vento não faz parte deste app.")
+            characteristic_load(loads, "wind_down_kNm", 'Pressão horizontal' if wall else "Pressão — para baixo", wind_width)
+            characteristic_load(loads, "wind_up_kNm", 'Sucção horizontal' if wall else "Sucção — para cima", wind_width)
+            st.caption("Informe magnitudes positivas. O cálculo das pressões de vento não faz parte deste app.")
         with st.expander("Força de manutenção e coeficientes de combinação"):
             c1, c2 = st.columns(2)
             with c1:
@@ -357,12 +410,12 @@ with tab_loads:
                 numeric(tension, "ct", "Eficiência da ligação Ct", "tension", minimum=0.001,
                         maximum=1.0, step=0.01, digits=4, optional=True)
             st.caption("Ct deve ser calculado para a forma de conexão adotada. Esses dados não dimensionam a ligação nem verificam efeitos fora do seu plano.")
-    with st.expander("Conversor auxiliar: carga por área → carga linear"):
-        c1, c2 = st.columns(2)
-        surface = c1.number_input("Carga por área (kN/m²)", min_value=0.0, value=0.5, step=0.05, key="surface_load")
-        tributary = c2.number_input("Faixa tributária (m)", min_value=0.0, value=1.5, step=0.1, key="tributary_width")
-        st.metric("Carga linear correspondente", f"{number(surface * tributary, 4)} kN/m")
-        st.caption("Transfira esse valor ao campo pertinente. O conversor não acrescenta cargas ao projeto.")
+        with st.expander("Conversor auxiliar: carga por área → carga linear"):
+            c1, c2 = st.columns(2)
+            surface = c1.number_input("Carga por área (kN/m²)", min_value=0.0, value=0.5, step=0.05, key="surface_load")
+            tributary = c2.number_input("Faixa tributária (m)", min_value=0.0, value=1.5, step=0.1, key="tributary_width")
+            st.metric("Carga linear correspondente", f"{number(surface * tributary, 4)} kN/m")
+            st.caption("Transfira esse valor ao campo pertinente. O conversor não acrescenta cargas ao projeto.")
 
 with tab_restraints:
     st.subheader("Estabilidade e condições de apoio")
