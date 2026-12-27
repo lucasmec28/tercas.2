@@ -156,7 +156,8 @@ def decimal_input(label: str, key: str, initial: float | None, *, minimum=None, 
             input_errors.append(label)
             invalid_numeric[key] = raw
         st.error(str(exc))
-        return initial
+        # Optional utilities must not display a plausible fallback after invalid input.
+        return initial if blocking else None
 
 
 def numeric(target: dict, field: str, label: str, group: str, *, minimum: float | None = 0.0,
@@ -474,8 +475,13 @@ with tab_loads:
                 surface = decimal_input("Carga por área (kN/m²)", "converter_surface_decimal", .5, minimum=0.0, digits=3, blocking=False)
             with c2:
                 tributary = decimal_input("Faixa tributária (m)", "converter_width_decimal", 1.5, minimum=0.0, digits=3, blocking=False)
-            st.metric("Carga linear correspondente", f"{number(surface * tributary, 4)} kN/m")
-            st.caption("Transfira esse valor ao campo pertinente. O conversor não acrescenta cargas ao projeto.")
+            if surface is not None and tributary is not None:
+                linear = surface * tributary
+                if math.isfinite(linear):
+                    st.metric("Carga linear correspondente", f"{number(linear, 4)} kN/m")
+                    st.caption("Transfira esse valor ao campo pertinente. O conversor não acrescenta cargas ao projeto.")
+                else:
+                    st.error("O resultado da conversão deve ser finito. Revise os dois valores.")
 
 with tab_restraints:
     st.subheader("Estabilidade e condições de apoio")

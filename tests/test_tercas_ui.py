@@ -141,6 +141,47 @@ class StreamlitRegression(unittest.TestCase):
         self.click('calculate'); self.assertEqual(self.at.session_state['result']['project']['member']['L_m'],6.75)
         self.tx('member_ndist_kN','4,5'); self.tx('member_ndist_kN',''); self.assertIsNone(self.at.session_state['project']['member']['ndist_kN'])
 
+    def test_optional_converter_rejects_invalid_result(self):
+        self.seg('load_mode','design')
+        self.tx('loads_qd_normal_kNm','1,25')
+        self.click('calculate')
+        before=self.load_state()
+        initial_result=deepcopy(self.at.session_state['result']['project'])
+        def enter(key, value):
+            self.at.text_input(key=key).set_value(value).run(); self.ok()
+        def result():
+            return [m.value for m in self.at.metric if m.label=='Carga linear correspondente']
+        def check_unchanged():
+            self.assertEqual(self.load_state(),before)
+            self.assertEqual(self.at.session_state['result']['project'],initial_result)
+            self.assertFalse(self.at.button(key='calculate').disabled)
+            self.assertFalse(self.at.button(key='calculate_batch').disabled)
+            self.assertTrue(any(e.proto.label=='Memória Word' for e in self.at.get('download_button')))
+        def check_invalid():
+            self.assertEqual(result(),[])
+            self.assertFalse(any('Transfira esse valor' in e.value for e in self.at.caption))
+            self.assertTrue(self.at.error)
+            check_unchanged()
+        enter('converter_surface_decimal','0,8')
+        enter('converter_width_decimal','1,5')
+        self.assertEqual(result(),['1,2000 kN/m'])
+        check_unchanged()
+        enter('converter_surface_decimal','1.234,56')
+        check_invalid()
+        enter('converter_surface_decimal','0,8')
+        enter('converter_width_decimal','abc')
+        check_invalid()
+        enter('converter_width_decimal','0')
+        self.assertEqual(result(),['0,0000 kN/m'])
+        check_unchanged()
+        enter('converter_surface_decimal','1e308')
+        enter('converter_width_decimal','2')
+        check_invalid()
+        enter('converter_surface_decimal','0,8')
+        enter('converter_width_decimal','1,5')
+        self.assertEqual(result(),['1,2000 kN/m'])
+        check_unchanged()
+
     def test_shared_wind_preserves_latest_edit_in_wall_modes(self):
         self.seg('member_element_type','wall_girt')
         self.seg('characteristic_entry','area'); self.tx('tributary_main','2,0')
