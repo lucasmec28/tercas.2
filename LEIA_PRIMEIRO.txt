@@ -1,8 +1,9 @@
 TERÇAS — PUBLICAÇÃO SIMPLES
 
 1. Extraia somente Tercas_Publicacao_Simples.zip.
-2. Envie estes quatro arquivos, lado a lado, para a raiz do repositório GitHub:
+2. Envie estes cinco arquivos, lado a lado, para a raiz do repositório GitHub:
    app.py
+   tercas_ui.py
    requirements.txt
    tercas_runtime.zip
    LEIA_PRIMEIRO.txt
@@ -10,14 +11,14 @@ TERÇAS — PUBLICAÇÃO SIMPLES
 4. No Streamlit Community Cloud, selecione seu repositório, a branch main,
    o arquivo principal app.py e Python 3.12.
 
-Para corrigir lucasmec28/tercas.2, atualize app.py e requirements.txt e acrescente
+Para corrigir lucasmec28/tercas.2, atualize app.py, tercas_ui.py e requirements.txt e acrescente
 tercas_runtime.zip na raiz. Os módulos antigos soltos não substituem esse ZIP.
 
 Se o repositório já contiver uma pasta tercas, o aplicativo dará preferência a
 ela. Nesse caso, mantenha essa pasta atualizada com o pacote completo, ou use um
-repositório de publicação simples contendo apenas os quatro arquivos acima.
+repositório de publicação simples contendo apenas os cinco arquivos acima.
 
-Atualizações: envie app.py, requirements.txt e tercas_runtime.zip sempre juntos,
+Atualizações: envie app.py, tercas_ui.py, requirements.txt e tercas_runtime.zip sempre juntos,
 obtidos da mesma distribuição. Não instale um pacote chamado tercas pelo pip.
 
 O pacote completo Tercas_Streamlit_GitHub.zip contém o código em pastas, exemplos,

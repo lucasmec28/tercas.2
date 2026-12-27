@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
+import math
 import re
 import sys
 
@@ -27,10 +28,13 @@ from tercas import engine, sections
 from tercas import catalog
 from tercas.orientation import is_girt
 from tercas.presets import PRESETS
-from tercas.project import default_project, import_project_json, project_fingerprint, validate_project
+from tercas.project import default_project, project_fingerprint, validate_project
 from tercas.reports import project_json, report_html, report_json
 from tercas.report_docx import report_docx, MIME as DOCX_MIME
 from tercas.visuals import diagram_figure, member_figure, number, section_figure, utilization_figure
+from tercas_ui import (batch_fingerprint, default_load_ui, dimensions_for_export,
+                       effective_widths, format_decimal, import_ui_json, parse_decimal,
+                       project_for_profile, project_ui_json, summarize_result)
 
 st.set_page_config(page_title="Terças e travessas | NBR 14762", page_icon=":material/architecture:", layout="wide")
 
@@ -64,15 +68,50 @@ elif st.session_state.project.get("schema_version") in (1, 2, 3, 4, 5):
     st.session_state.result_fingerprint = None
 
 
+# Migrate the presentation-only values if this is an already open session.
+# A revision changes widget identities, but no longer changes load units or tributary widths.
+if "load_ui" not in st.session_state:
+    initial_ui = default_load_ui()
+    old_prefix = f"input_{st.session_state.revision}_"
+    old_keys = {'entry': 'characteristic_entry', 'main': 'tributary_main',
+                'separate': 'other_tributary_bases', 'live': 'tributary_live', 'wind': 'tributary_wind'}
+    for field, suffix in old_keys.items():
+        key = old_prefix + suffix
+        if key in st.session_state:
+            initial_ui[field] = st.session_state[key]
+    st.session_state.load_ui = initial_ui
+    st.session_state.revision += 1
+
+RESULT_TAB = "4 · Resultados"
+BATCH_TAB = "5 · Cálculo em lote"
+input_errors = []
+invalid_numeric = {}
+
+
 def widget_key(path: str) -> str:
     return f"input_{st.session_state.revision}_{path}"
 
 
-def replace_project(value: dict) -> None:
+def replace_project(value: dict, *, ui: dict | None = None, reset_batch: bool = False) -> None:
     st.session_state.project = deepcopy(value)
+    old_revision = st.session_state.revision
+    if ui is not None:
+        st.session_state.load_ui = deepcopy(ui)
     st.session_state.revision += 1
+    if ui is None:
+        # A section swap may invalidate section-specific fields, never an unfinished common input.
+        old_prefix = f"input_{old_revision}_"
+        for key, raw in st.session_state.get('invalid_numeric', {}).items():
+            if key.startswith(old_prefix):
+                field = key[len(old_prefix):]
+                if not field.startswith(('tension_', 'member_ndist_', 'member_mdist_', 'member_ml_minor_')):
+                    st.session_state[widget_key(field)] = raw
     st.session_state.result = None
     st.session_state.result_fingerprint = None
+    if reset_batch:
+        st.session_state.batch_rows = None
+        st.session_state.batch_signature = None
+        st.session_state.auto_calculate = False
 
 
 def select_catalog_profile(key: str, identifier: str | None = None) -> None:
@@ -81,62 +120,76 @@ def select_catalog_profile(key: str, identifier: str | None = None) -> None:
         st.session_state.result = None
         st.session_state.result_fingerprint = None
         return
-    entry = catalog.entry_by_id(identifier)
-    value = deepcopy(st.session_state.project)
-    changed = value['profile'] != entry['profile']
-    value['profile'] = deepcopy(entry['profile'])
-    value['material']['nu'] = 0.3
-    value['member']['minor_critical_mode'] = 'automatic'
-    for field in ('ml_minor_pos_kNm', 'ml_minor_neg_kNm', 'mdist_minor_pos_kNm',
-                  'mdist_minor_neg_kNm', 'mdist_major_kNm', 'mdist_minor_kNm'):
-        value['member'][field] = None
-    value['member']['minor_critical_source'] = ''
-    if changed:
-        value['member']['ndist_kN'] = None
-        value['tension'] = dict.fromkeys(('an0_mm2', 'an_mm2', 'ct'), None)
+    value = project_for_profile(st.session_state.project, catalog.entry_by_id(identifier))
     replace_project(value)
+
+
+def normalize_decimal_widget(key: str) -> None:
+    raw = st.session_state.get(key)
+    try:
+        parse_decimal(raw, optional=True)
+    except ValueError:
+        return
+    if raw:
+        st.session_state[key] = raw.replace('.', ',')
+
+
+def decimal_input(label: str, key: str, initial: float | None, *, minimum=None, maximum=None,
+                  digits=2, help_text=None, optional=False, blocking=True) -> float | None:
+    # The displayed rounding is cosmetic: unchanged defaults retain full numerical precision.
+    formatted = format_decimal(initial, digits)
+    if key not in st.session_state:
+        st.session_state[key] = formatted
+    raw = st.text_input(label, key=key, max_chars=64, help=help_text,
+                        placeholder="Não informado" if optional else "Ex.: 1,25",
+                        persist_state="session", on_change=normalize_decimal_widget, args=(key,))
+    try:
+        parsed = parse_decimal(raw, minimum=minimum, maximum=maximum, optional=optional)
+        # Check bounds of the actual unrounded number as well.
+        if raw == formatted and initial is not None:
+            if minimum is not None and initial < minimum or maximum is not None and initial > maximum:
+                raise ValueError("Valor fora dos limites permitidos.")
+            return initial
+        return parsed
+    except ValueError as exc:
+        if blocking:
+            input_errors.append(label)
+            invalid_numeric[key] = raw
+        st.error(str(exc))
+        return initial
 
 
 def numeric(target: dict, field: str, label: str, group: str, *, minimum: float | None = 0.0,
             maximum: float | None = None, step: float = 1.0, digits: int = 2,
             help_text: str | None = None, optional: bool = False) -> None:
-    value = target[field]
-    key = widget_key(f"{group}_{field}")
-    initial = None if value is None else float(value)
-    if optional:
-        # Keep a genuinely empty default so clearing a previously supplied
-        # eigenvalue returns None instead of silently restoring its old value.
-        if key not in st.session_state:
-            st.session_state[key] = initial
-        initial = None
-    target[field] = st.number_input(
-        label, min_value=minimum, max_value=maximum,
-        value=initial, step=float(step), format=f"%.{digits}f",
-        key=key, help=help_text,
-        placeholder="Não informado" if optional else None,
-        persist_state="session",
-    )
-
-
-def change_characteristic_load_unit() -> None:
-    # Recreate each field from its last canonical load on a unit change.
-    epoch_key = widget_key("load_unit_epoch")
-    st.session_state[epoch_key] = st.session_state.get(epoch_key, 0) + 1
+    target[field] = decimal_input(label, widget_key(f"{group}_{field}"), target[field],
+                                  minimum=minimum, maximum=maximum, digits=digits,
+                                  help_text=help_text, optional=optional)
 
 
 def characteristic_load(target: dict, field: str, label: str, width_m: float | None,
                         *, step: float = 0.05, digits: int = 3,
                         help_text: str | None = None) -> None:
     unit = "kN/m" if width_m is None else "kN/m²"
-    epoch = st.session_state.get(widget_key("load_unit_epoch"), 0)
-    key = widget_key(f"characteristic_{epoch}_{field}")
-    # Stable widget values preserve the area intensity if tributary width changes.
-    if key not in st.session_state:
-        st.session_state[key] = float(target[field]) / (width_m if width_m is not None else 1.0)
-    entered = st.number_input(f"{label} ({unit})", min_value=0.0, step=step,
-                              format=f"%.{digits}f", key=key, help=help_text,
-                              persist_state="session")
-    target[field] = entered if width_m is None else entered * width_m
+    key = widget_key(f"characteristic_{load_ui['epoch']}_{field}")
+    previous = load_ui['values'].get(field)
+    old_width = load_ui['effective'].get(field)
+    # Rebuild intensity from the canonical load only on entry/mode change (or import).
+    # Width changes otherwise retain the exact user-entered intensity.
+    initial = float(target[field]) / (width_m if width_m is not None else 1.0) if previous is None else previous
+    entered = decimal_input(f"{label} ({unit})", key, initial, minimum=0.0,
+                            digits=digits, help_text=help_text)
+    if entered != initial or (previous is not None and old_width != width_m):
+        converted = entered if width_m is None else entered * width_m
+        if not math.isfinite(converted):
+            input_errors.append(label)
+            invalid_numeric[key] = st.session_state[key]
+            st.error("A carga linear convertida deve ser finita. Revise a carga e a faixa tributária.")
+            return
+        target[field] = converted
+    # Avoid round-trip numerical drift when just changing units/view or swapping profiles.
+    load_ui['values'][field] = entered
+    load_ui['effective'][field] = width_m
     if width_m is not None:
         st.caption(f"No cálculo: {number(target[field], 6)} kN/m")
 
@@ -173,20 +226,20 @@ with st.sidebar:
     st.caption("Entradas e resultados ficam nesta sessão. Baixe o projeto para retomá-lo depois.")
     selected_preset = st.selectbox("Exemplo do caderno", list(PRESETS), key="preset_selection")
     if st.button("Carregar exemplo", icon=":material/book:", width="stretch", key="load_preset"):
-        replace_project(PRESETS[selected_preset])
+        replace_project(PRESETS[selected_preset], ui=default_load_ui(), reset_batch=True)
         st.rerun()
     if st.button("Novo projeto", icon=":material/add:", width="stretch", key="new_project"):
-        replace_project(default_project())
+        replace_project(default_project(), ui=default_load_ui(), reset_batch=True)
         st.rerun()
     with st.expander("Abrir projeto JSON", icon=":material/upload_file:"):
         uploaded = st.file_uploader("Arquivo de entradas", type=["json"], key="project_upload")
         if st.button("Importar entradas", disabled=uploaded is None, key="import_project") and uploaded is not None:
             try:
-                loaded = import_project_json(uploaded.getvalue().decode("utf-8-sig"))
+                loaded, loaded_ui = import_ui_json(uploaded.getvalue())
             except (ValueError, UnicodeDecodeError) as exc:
                 st.error(str(exc))
             else:
-                replace_project(loaded)
+                replace_project(loaded, ui=loaded_ui, reset_batch=True)
                 st.rerun()
     project_download = st.container()
     st.divider()
@@ -194,12 +247,13 @@ with st.sidebar:
     st.caption("A avaliação do galpão, das contenções e das ligações deve ser compatível com as hipóteses informadas.")
 
 draft = deepcopy(st.session_state.project)
+load_ui = deepcopy(st.session_state.load_ui)
 profile, material, member = draft["profile"], draft["material"], draft["member"]
 loads, support, panel, limits = draft["loads"], draft["support"], draft["panel"], draft["limits"]
 tension = draft.setdefault("tension", {"an0_mm2": None, "an_mm2": None, "ct": None})
 
 st.title("Terças e travessas de aço formadas a frio")
-st.caption("Da seção à memória de cálculo · NBR 14762:2010")
+st.caption("Da seção à memória de cálculo · NBR 14762:2010 · Use vírgula decimal, sem separador de milhar.")
 member['element_type'] = st.segmented_control('Elemento a dimensionar', list(ELEMENTS),
     format_func=lambda value: ELEMENTS[value], default=member['element_type'], required=True,
     key=widget_key('member_element_type'), persist_state='session')
@@ -208,8 +262,9 @@ if wall:
     st.caption('Perfil aberto para baixo, com alma horizontal. Gravidade: flexão menor com alma comprimida (My negativo). Vento horizontal: flexão maior. O motor e as resistências são os mesmos das terças.')
 draft["name"] = st.text_input("Identificação do caso", value=draft["name"], max_chars=160,
                                key=widget_key("name"), placeholder="Ex.: cobertura — eixo 3")
-tab_section, tab_loads, tab_restraints, tab_results = st.tabs(
-    ["1 · Seção e vão", "2 · Ações", "3 · Vínculos e contenções", "4 · Resultados"]
+tab_section, tab_loads, tab_restraints, tab_results, tab_batch = st.tabs(
+    ["1 · Seção e vão", "2 · Ações", "3 · Vínculos e contenções", RESULT_TAB, BATCH_TAB],
+    key="main_tabs", on_change="rerun",
 )
 
 props = None
@@ -315,36 +370,39 @@ with tab_loads:
         format_func=lambda value: "Cargas características" if value == "characteristic" else "Cargas já combinadas",
         default=loads["mode"], required=True, key=widget_key("load_mode"),
     )
+    if loads['mode'] != load_ui['last_mode']:
+        load_ui.update(values={}, effective={}, epoch=load_ui['epoch'] + 1, last_mode=loads['mode'])
     if loads["mode"] == "characteristic":
         entry = st.segmented_control(
             "Unidade das cargas distribuídas", ["linear", "area"],
             format_func=lambda v: "Linear (kN/m)" if v == "linear" else "Por área (kN/m²)",
-            default="linear", required=True, key=widget_key("characteristic_entry"),
-            on_change=change_characteristic_load_unit, persist_state="session",
+            default=load_ui['entry'], required=True, key=widget_key("characteristic_entry"),
+            persist_state="session",
         )
-        gravity_width = live_width = wind_width = None
+        if entry != load_ui['entry']:
+            load_ui.update(entry=entry, values={}, effective={}, epoch=load_ui['epoch'] + 1)
         if entry == "area":
-            gravity_width = st.number_input(
-                "Faixa tributária principal (m)", min_value=0.001, value=1.0,
-                step=0.1, format="%.3f", key=widget_key("tributary_main"), persist_state="session",
-                help="Em uma barra interna com espaçamento regular, use a distância entre barras. "
+            load_ui['main'] = decimal_input(
+                "Faixa tributária principal (m)", widget_key("tributary_main"), load_ui['main'],
+                minimum=.001, digits=3,
+                help_text="Em uma barra interna com espaçamento regular, use a distância entre barras. "
                           "Na borda ou com vãos desiguais, use a largura de influência real. "
                           "Meça na mesma base da carga: projeção horizontal, plano de cobertura ou fachada.",
             )
-            live_width = wind_width = gravity_width
-            if st.checkbox("Sobrecarga ou vento em outra base de área",
-                           key=widget_key("other_tributary_bases"), persist_state="session"):
+            load_ui['separate'] = st.checkbox("Sobrecarga ou vento em outra base de área",
+                           value=load_ui['separate'], key=widget_key("other_tributary_bases"), persist_state="session")
+            if load_ui['separate']:
                 live_col, wind_col = st.columns(2)
                 with live_col:
-                    live_width = st.number_input("Faixa tributária da sobrecarga (m)", min_value=0.001,
-                        value=gravity_width, step=0.1, format="%.3f",
-                        key=widget_key("tributary_live"), persist_state="session")
+                    load_ui['live'] = decimal_input("Faixa tributária da sobrecarga (m)", widget_key("tributary_live"),
+                        load_ui['live'] or load_ui['main'], minimum=.001, digits=3)
                 with wind_col:
-                    wind_width = st.number_input("Faixa tributária do vento (m)", min_value=0.001,
-                        value=gravity_width, step=0.1, format="%.3f",
-                        key=widget_key("tributary_wind"), persist_state="session")
+                    load_ui['wind'] = decimal_input("Faixa tributária do vento (m)", widget_key("tributary_wind"),
+                        load_ui['wind'] or load_ui['main'], minimum=.001, digits=3)
             st.caption("O app multiplica cada carga pela faixa na mesma base de área. "
-                       "O JSON continua salvando os valores lineares usados no cálculo.")
+                       "A seção e os cálculos preservam esta configuração; o JSON guarda os valores lineares e a configuração de área.")
+        widths = effective_widths(load_ui)
+        gravity_width, live_width, wind_width = widths['g_metal_kNm'], widths['q_kNm'], widths['wind_up_kNm']
         st.info("O peso próprio do perfil é acrescentado automaticamente; pressão e sucção são casos alternativos.")
         left, right = st.columns(2, gap="large")
         with left, st.container(border=True):
@@ -393,7 +451,7 @@ with tab_loads:
                 st.subheader('Vento característico isolado — flecha perpendicular ao fechamento')
                 for column,field,label in zip(st.columns(2),('wind_down_kNm','wind_up_kNm'),('Pressão Wk (kN/m)','Sucção Wk (kN/m)')):
                     with column:
-                        numeric(loads,field,label,'loads',minimum=0.,step=.05,digits=3)
+                        numeric(loads,field,label,f"loads_wind_epoch_{load_ui['epoch']}",minimum=0.,step=.05,digits=3)
                 st.caption('Magnitudes positivas, sem descontar gravidade. São usadas somente nos casos isolados de ELS; não são adicionadas às cargas de cálculo qd nem à combinação qs.')
         st.warning("A análise com força axial representa uma barra ideal isolada, inicialmente reta. Ela não substitui a análise global do galpão nem a consideração das imperfeições do sistema.")
         with st.expander("Dados para resistência à tração"):
@@ -412,8 +470,10 @@ with tab_loads:
             st.caption("Ct deve ser calculado para a forma de conexão adotada. Esses dados não dimensionam a ligação nem verificam efeitos fora do seu plano.")
         with st.expander("Conversor auxiliar: carga por área → carga linear"):
             c1, c2 = st.columns(2)
-            surface = c1.number_input("Carga por área (kN/m²)", min_value=0.0, value=0.5, step=0.05, key="surface_load")
-            tributary = c2.number_input("Faixa tributária (m)", min_value=0.0, value=1.5, step=0.1, key="tributary_width")
+            with c1:
+                surface = decimal_input("Carga por área (kN/m²)", "converter_surface_decimal", .5, minimum=0.0, digits=3, blocking=False)
+            with c2:
+                tributary = decimal_input("Faixa tributária (m)", "converter_width_decimal", 1.5, minimum=0.0, digits=3, blocking=False)
             st.metric("Carga linear correspondente", f"{number(surface * tributary, 4)} kN/m")
             st.caption("Transfira esse valor ao campo pertinente. O conversor não acrescenta cargas ao projeto.")
 
@@ -540,17 +600,26 @@ with tab_restraints:
                 help_text='O catálogo atual é de flexão. A compressão utiliza este dado externo apenas quando a dispensa normativa não é demonstrada.')
 
 st.session_state.project = deepcopy(draft)
+st.session_state.load_ui = deepcopy(load_ui)
+st.session_state.invalid_numeric = invalid_numeric
 fingerprint = project_fingerprint(draft)
 filename = re.sub(r"[^\w-]+", "_", draft["name"].strip(), flags=re.UNICODE).strip("_") or "terca"
 with project_download:
-    st.download_button("Salvar entradas JSON", project_json(draft), file_name=f"{filename}_entradas.json",
+    st.download_button("Salvar entradas JSON", project_ui_json(draft, load_ui), file_name=f"{filename}_entradas.json",
                        mime="application/json", icon=":material/save:", key="download_project",
-                       on_click="ignore", width="stretch")
+                       on_click="ignore", width="stretch", disabled=bool(input_errors))
+    if dimensions_for_export(load_ui) != dimensions_for_export(default_load_ui()):
+        with st.expander("JSON linear para versões anteriores"):
+            st.download_button("Salvar JSON compatível", project_json(draft), file_name=f"{filename}_entradas_lineares.json",
+                               mime="application/json", key="download_legacy_project", on_click="ignore",
+                               disabled=bool(input_errors))
+            st.caption("Inclui as ações em kN/m, sem as opções de apresentação por área.")
 
 with tab_results:
     calculate_clicked = st.button("Calcular e verificar", type="primary", icon=":material/calculate:",
-                                   key="calculate", width="stretch", disabled=not catalog_ready or selected_catalog_id is None)
-    if calculate_clicked and catalog_ready and selected_catalog_id is not None:
+                                   key="calculate", width="stretch", disabled=not catalog_ready or selected_catalog_id is None or bool(input_errors))
+    automatic_calculation = st.session_state.pop('auto_calculate', False)
+    if (calculate_clicked or automatic_calculation) and catalog_ready and selected_catalog_id is not None and not input_errors:
         try:
             with st.spinner("Calculando estabilidade, combinações, resistências e deslocamentos…"):
                 calculated = calculate_cached(draft)
@@ -562,8 +631,10 @@ with tab_results:
             st.session_state.result = calculated
             st.session_state.result_fingerprint = fingerprint
     result = st.session_state.result
-    stale = result is not None and st.session_state.result_fingerprint != fingerprint
-    if result is None:
+    stale = result is not None and (st.session_state.result_fingerprint != fingerprint or bool(input_errors))
+    if input_errors:
+        st.warning("Corrija os campos numéricos destacados antes de calcular ou baixar resultados.")
+    elif result is None:
         st.info("Preencha as três primeiras áreas e calcule. O resultado apresentará os critérios atendidos, os reprovados e o que ficou pendente.")
     elif stale:
         st.warning("As entradas foram alteradas. Recalcule para atualizar tabelas, gráficos e relatórios.",
@@ -707,3 +778,99 @@ with tab_results:
                     "Composição": item.get("description", "")}
                    for item in result.get("combinations", [])], "Combinações e esforços concomitantes utilizados no cálculo")
             st.caption("Pressão e sucção são alternativas. A força de manutenção é alternativa a Q distribuída. Os relatórios preservam as combinações usadas em cada verificação.")
+
+
+# Batch: one shared project, real catalog profiles, identical engineering engine.
+# Store only lightweight summaries, never eagerly build Word/HTML or retain full reports.
+def open_batch_profile(identifier: str, signature: tuple) -> None:
+    # The button is rendered only for a fresh batch; guard against a stale callback as well.
+    if st.session_state.get('batch_signature') != signature:
+        return
+    value = project_for_profile(st.session_state.project, catalog.entry_by_id(identifier), reset_section_fields=True)
+    replace_project(value)
+    st.session_state.auto_calculate = True
+    st.session_state.main_tabs = RESULT_TAB
+
+
+with tab_batch:
+    st.subheader("Comparar perfis do catálogo")
+    st.caption("O cálculo utiliza as ações, o vão, o aço e os vínculos das guias anteriores, recalculando o peso próprio de cada perfil. Não gera arquivos de memória no lote.")
+    st.info("Cada perfil utiliza os críticos do catálogo (ν = 0,30). Os críticos manuais, Ndist e os dados de área líquida/Ct não são transferidos; quando necessários, aparecem como pendências. No modo de cargas já combinadas, as cargas totais são mantidas exatamente como informadas, sem acrescentar peso próprio.")
+    filter_cols = st.columns(3)
+    with filter_cols[0]:
+        families = st.multiselect("Famílias", ['U', 'Ue'], default=['Ue'], key='batch_families')
+    family_entries = [entry for entry in catalog_entries if entry['profile']['family'] in families]
+    heights = sorted({entry['profile']['h_mm'] for entry in family_entries})
+    thicknesses = sorted({entry['profile']['t_mm'] for entry in family_entries})
+    with filter_cols[1]:
+        chosen_heights = st.multiselect("Alturas h (mm) · vazio = todas", heights,
+                                        format_func=lambda x: number(x, 1), key='batch_heights')
+    with filter_cols[2]:
+        chosen_thicknesses = st.multiselect("Espessuras t (mm) · vazio = todas", thicknesses,
+                                            format_func=lambda x: number(x, 3), key='batch_thicknesses')
+    filtered = [entry for entry in family_entries if
+                (not chosen_heights or entry['profile']['h_mm'] in chosen_heights) and
+                (not chosen_thicknesses or entry['profile']['t_mm'] in chosen_thicknesses)]
+    query = st.text_input("Filtrar por nome (opcional)", key='batch_query').strip().casefold()
+    if query:
+        # Catalog labels use dot decimals; accept a comma in the filter as well.
+        filtered = [entry for entry in filtered if query.replace(',', '.') in entry['label'].casefold().replace(',', '.')]
+    st.caption(f"{len(filtered)} perfis serão avaliados.")
+    signature = batch_fingerprint(draft, filtered)
+    if st.button("Calcular perfis filtrados", key='calculate_batch', type='primary', icon=':material/calculate:',
+                 disabled=not filtered or bool(input_errors), width='stretch'):
+        rows = []
+        progress = st.progress(0, text="Calculando perfis…")
+        for i, entry in enumerate(filtered):
+            try:
+                summary = summarize_result(entry, engine.calculate(project_for_profile(draft, entry, reset_section_fields=True)))
+            except Exception as exc:
+                # A single unavailable candidate must not abort or be reported as passing the batch.
+                summary = {'id':entry['id'], 'label':entry['label'], 'status':'error', 'mass':None,
+                           'utilization':None, 'governing':'', 'case':'', 'fail':0, 'pending':0,
+                           'excluded':0, 'error':f'{type(exc).__name__}: {exc}'}
+            rows.append(summary)
+            progress.progress((i + 1) / len(filtered), text=f"{i + 1}/{len(filtered)} perfis avaliados")
+        progress.empty()
+        st.session_state.batch_rows = rows
+        st.session_state.batch_signature = signature
+        st.session_state.batch_generation = st.session_state.get('batch_generation', 0) + 1
+    batch_rows = st.session_state.get('batch_rows')
+    if input_errors:
+        st.warning("Corrija os campos numéricos destacados antes do cálculo em lote.")
+    elif batch_rows is not None and st.session_state.get('batch_signature') != signature:
+        st.warning("As entradas compartilhadas ou os filtros mudaram. Recalcule o lote para comparar.")
+    elif batch_rows:
+        rank = {'pass': 0, 'partial': 1, 'pending': 2, 'fail': 3, 'error': 4}
+        batch_rows = sorted(batch_rows, key=lambda row: (rank.get(row['status'], 5),
+                         row['mass'] if row['mass'] is not None else float('inf'), row['label']))
+        computed_rows = [row for row in batch_rows if row['status'] != 'error']
+        st.caption("Ordenação inicial por situação e menor massa linear; clique nos cabeçalhos para reordenar. Selecione uma linha ou um perfil abaixo para detalhar. Pendente e parcial não equivalem a aprovação integral.")
+        summary_table = [{'Perfil': row['label'], 'Situação': STATUS.get(row['status'], 'Erro de cálculo'),
+                          'Massa (kg/m)': row['mass'], 'Utilização governante': row['utilization'],
+                          'Governante': row['governing'], 'Caso': row['case'], 'Reprovadas': row['fail'],
+                          'Pendentes': row['pending'], 'Excluídas': row['excluded'], 'Erro': row['error']}
+                         for row in batch_rows]
+        table_key = f"batch_summary_{st.session_state.get('batch_generation', 0)}"
+        event = st.dataframe(summary_table, hide_index=True, width='stretch', key=table_key,
+                     on_select='rerun', selection_mode='single-row',
+                     alt='Comparação dos resultados dos perfis filtrados')
+        selected_rows = event.selection.rows
+        selection = (table_key, tuple(selected_rows))
+        if selection != st.session_state.get('batch_last_selection'):
+            st.session_state.batch_last_selection = selection
+            if selected_rows and 0 <= selected_rows[0] < len(batch_rows):
+                chosen_row = batch_rows[selected_rows[0]]
+                if chosen_row['status'] != 'error':
+                    st.session_state.batch_selected_profile = chosen_row['id']
+        if computed_rows:
+            labels = {row['id']: row['label'] for row in computed_rows}
+            if st.session_state.get('batch_selected_profile') not in labels:
+                st.session_state.batch_selected_profile = next(iter(labels))
+            identifier = st.selectbox("Perfil para detalhar na guia Resultados", list(labels),
+                                      format_func=labels.get, key='batch_selected_profile',
+                                      placeholder='Selecione um perfil')
+            st.button("Abrir perfil e calcular memória", key='open_batch_profile', icon=':material/description:',
+                      on_click=open_batch_profile, args=(identifier, signature), width='stretch')
+        else:
+            st.error("Nenhum perfil foi calculado. Revise as entradas e as mensagens de erro da tabela.")
